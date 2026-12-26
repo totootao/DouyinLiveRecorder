@@ -1518,7 +1518,7 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                             error_count += 1
                                             error_window.append(1)
 
-                                else:
+                                elif record_save_type == "TS":
                                     if split_video_by_time:
                                         now = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime())
                                         filename = anchor_name + f'_{title_in_name}' + now + ".ts"
