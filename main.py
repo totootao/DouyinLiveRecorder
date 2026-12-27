@@ -18,6 +18,7 @@ import threading
 import time
 import datetime
 import re
+import socket
 import shutil
 import random
 import uuid
@@ -540,6 +541,33 @@ def select_source_url(link, stream_info):
             return stream_info.get('flv_url')
 
     return stream_info.get('record_url')
+
+
+def ipv4_direct_url(url: str) -> tuple[str, str | None]:
+    """
+    将URL中的域名解析为IPv4地址并直接替换进URL, 返回 (新URL, 原域名)。
+    解析失败或无IPv4记录时原样返回 (原URL, None)。
+
+    背景: 部分直播源CDN(如快手 tx-origin.pull.yximgs.com)的IPv6解析记录
+    优先且多数服务器无IPv6出口, ffmpeg按解析顺序连接、IPv6超时后直接报错
+    (返回码146), 不会自动回退IPv4。ffmpeg默认不校验TLS证书, 目标CDN兼容
+    IP直连+Host头方式, 因此可安全地将IPv4直写URL。
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        if not host or host.startswith('[') or re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', host):
+            return url, None
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+        ipv4 = sorted({i[4][0] for i in infos})[0]
+        port = f':{parts.port}' if parts.port else ''
+        new_url = urllib.parse.urlunsplit(
+            (parts.scheme, f'{ipv4}{port}', parts.path, parts.query, parts.fragment))
+        logger.debug(f"直播源域名 {host} 已改用IPv4直连: {ipv4}")
+        return new_url, host
+    except Exception as e:
+        logger.warning(f"直播源IPv4直连改写失败, 使用原URL: {e}")
+        return url, None
 
 
 def start_record(url_data: tuple, count_variable: int = -1) -> None:
@@ -1195,6 +1223,11 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 ]
 
                                 headers = get_record_headers(platform, record_url)
+                                if platform == '快手直播':
+                                    real_url, origin_host = ipv4_direct_url(real_url)
+                                    if origin_host:
+                                        host_header = f'Host: {origin_host}'
+                                        headers = f'{headers}\r\n{host_header}' if headers else host_header
                                 if headers:
                                     ffmpeg_command.insert(11, "-headers")
                                     ffmpeg_command.insert(12, headers)
