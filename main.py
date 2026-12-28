@@ -543,47 +543,159 @@ def select_source_url(link, stream_info):
     return stream_info.get('record_url')
 
 
-def ipv4_direct_url(url: str) -> tuple[str, str | None]:
-    """
-    将URL中的域名解析为可达的IPv4地址并直接替换进URL, 返回 (新URL, 原域名)。
-    解析失败、无IPv4记录或所有IP均连不通时原样返回 (原URL, None)。
+_PROBE_USER_AGENT = ("Mozilla/5.0 (Linux; Android 11; SAMSUNG SM-G973U) AppleWebKit/537.36 ("
+                     "KHTML, like Gecko) SamsungBrowser/14.2 Chrome/87.0.4280.141 Mobile "
+                     "Safari/537.36")
+_ipv4_fix_cache = {}
+_hosts_file_lock = threading.Lock()
+_probe_lock = threading.Lock()
+_HOSTS_MARKER = '# direct-ipv4'
 
-    背景: 部分直播源CDN(如快手 tx-origin.pull.yximgs.com)的IPv6解析记录
-    优先且多数服务器无IPv6出口, ffmpeg按解析顺序连接、IPv6超时后直接报错
-    (返回码146), 不会自动回退IPv4。ffmpeg默认不校验TLS证书, 目标CDN兼容
-    IP直连+Host头方式, 因此可安全地将IPv4直写URL。
-    另外CDN按DNS地区调度可能返回多个A记录, 对每个IP做TCP连通性探测
-    (3秒超时)后再选用, 避免选中不可达的节点。
+
+def _dns_query_a(host: str, server: str) -> set[str]:
+    """向指定公共DNS服务器发起UDP A记录查询, 返回IP集合。失败抛异常由调用方忽略。"""
+    import struct
+    tid = random.randint(0, 65535)
+    query = struct.pack('>HHHHHH', tid, 0x0100, 1, 0, 0, 0)
+    for label in host.split('.'):
+        query += bytes([len(label)]) + label.encode()
+    query += b'\x00' + struct.pack('>HH', 1, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(3)
+    try:
+        sock.sendto(query, (server, 53))
+        data, _ = sock.recvfrom(4096)
+    finally:
+        sock.close()
+    idx = 12
+    while data[idx] != 0:
+        idx += data[idx] + 1
+    idx += 5
+    ips = set()
+    for _ in range(struct.unpack('>H', data[6:8])[0]):
+        if data[idx] & 0xC0:
+            idx += 2
+        else:
+            while data[idx] != 0:
+                idx += data[idx] + 1
+            idx += 1
+        rtype, _rclass, _ttl, rdlen = struct.unpack('>HHIH', data[idx:idx + 10])
+        idx += 10
+        if rtype == 1 and rdlen == 4:
+            ips.add(socket.inet_ntoa(data[idx:idx + 4]))
+        idx += rdlen
+    return ips
+
+
+def _update_hosts_entry(host: str, ipv4: str) -> None:
+    """向 /etc/hosts 写入 host -> ipv4 映射(幂等, 先清除本工具旧条目)。"""
+    with _hosts_file_lock:
+        path = '/etc/hosts'
+        try:
+            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                lines = [line for line in f.read().splitlines()
+                         if not (_HOSTS_MARKER in line and host in line)]
+            lines.append(f'{ipv4} {host} {_HOSTS_MARKER}')
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(lines) + '\n')
+        except Exception:
+            raise
+
+
+def _remove_hosts_entries(host: str) -> None:
+    """清除 /etc/hosts 中本工具针对 host 写入的条目。"""
+    with _hosts_file_lock:
+        path = '/etc/hosts'
+        try:
+            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                lines = [line for line in f.read().splitlines()
+                         if not (_HOSTS_MARKER in line and host in line)]
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('\n'.join(lines) + ('\n' if lines else ''))
+        except Exception:
+            pass
+
+
+def _ffmpeg_probe_ok(url: str) -> bool:
+    """用 ffmpeg 实际拉取1秒流来探测节点可用性。
+    仅当 ffmpeg 正常读到数据(退出码0)才视为可用; TLS握手被拒/超时/HTTP错误均视为不可用。
+    """
+    try:
+        result = subprocess.run(
+            ['ffmpeg', '-y',
+             '-rw_timeout', '6000000',
+             '-loglevel', 'error',
+             '-hide_banner',
+             '-user_agent', _PROBE_USER_AGENT,
+             '-i', url,
+             '-t', '1',
+             '-f', 'null', '-'],
+            capture_output=True, text=True, timeout=10
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def ipv4_direct_url(url: str) -> str:
+    """
+    为直播源探测可用CDN节点并固定到 /etc/hosts, 返回(可能不变)的URL。
+
+    背景: 快手等平台的部分源站线路(tx-origin.pull.yximgs.com)会按客户端
+    TLS指纹做风控, 且CDN按DNS地区调度, 某些节点对ffmpeg直接拒绝握手或
+    黑洞数据。本函数从本机解析器+多个公共DNS收集全部A记录候选, 逐一以
+    ffmpeg真实拉流探测, 将可用节点写入 /etc/hosts 固定(保留域名访问,
+    TLS SNI正常); 探测结果缓存10分钟。
+    仅对快手平台调用; 失败时保持原URL不受影响。
     """
     try:
         parts = urllib.parse.urlsplit(url)
         host = parts.hostname
         if not host or host.startswith('[') or re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', host):
-            return url, None
-        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
-        candidates = sorted({i[4][0] for i in infos})
-        probe_port = parts.port or (443 if parts.scheme == 'https' else 80)
-        ipv4 = None
-        for candidate in candidates:
-            try:
-                conn = socket.create_connection((candidate, probe_port), timeout=3)
-                conn.close()
-                ipv4 = candidate
-                break
-            except OSError:
-                logger.warning(f"直播源 {host} 的IPv4记录 {candidate} 无法连通, 尝试下一个")
-        if not ipv4:
-            logger.warning(f"直播源 {host} 的所有IPv4记录均无法连通, 使用原URL")
-            return url, None
-        port = f':{parts.port}' if parts.port else ''
-        new_url = urllib.parse.urlunsplit(
-            (parts.scheme, f'{ipv4}{port}', parts.path, parts.query, parts.fragment))
-        logger.debug(f"直播源域名 {host} 已改用IPv4直连: {ipv4}")
-        return new_url, host
-    except Exception as e:
-        logger.warning(f"直播源IPv4直连改写失败, 使用原URL: {e}")
-        return url, None
+            return url
 
+        with _probe_lock:
+            now = time.time()
+            cached = _ipv4_fix_cache.get(host)
+            if cached and now - cached[1] < 600:
+                return url
+
+            _remove_hosts_entries(host)
+            candidates = set()
+            try:
+                infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+                candidates |= {i[4][0] for i in infos}
+            except Exception:
+                pass
+            for server in ('223.5.5.5', '119.29.29.29', '114.114.114.114'):
+                try:
+                    candidates |= _dns_query_a(host, server)
+                except Exception:
+                    pass
+
+            if cached and cached[0] in candidates:
+                candidates = [cached[0]] + sorted(candidates - {cached[0]})
+            else:
+                candidates = sorted(candidates)
+
+            for candidate in candidates:
+                try:
+                    _update_hosts_entry(host, candidate)
+                except Exception as e:
+                    logger.warning(f"写入 /etc/hosts 失败({e}), 跳过节点探测方案")
+                    return url
+                if _ffmpeg_probe_ok(url):
+                    logger.info(f"直播源 {host} 已固定到可用CDN节点 {candidate}")
+                    _ipv4_fix_cache[host] = [candidate, now]
+                    return url
+                logger.warning(f"直播源 {host} 节点 {candidate} ffmpeg探测不可用, 尝试下一个")
+                _remove_hosts_entries(host)
+
+            logger.warning(f"直播源 {host} 所有候选节点均探测失败, 保持默认解析")
+            return url
+    except Exception as e:
+        logger.warning(f"直播源节点探测异常, 使用原URL: {e}")
+        return url
 
 def start_record(url_data: tuple, count_variable: int = -1) -> None:
     global error_count
@@ -1215,10 +1327,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                         max_muxing_queue_size = "2048"
                                         break
 
-                                # 必须在构建ffmpeg_command之前完成URL改写, 否则 -i 仍是原域名
-                                origin_host = None
+                                # 快手源站线路按TLS指纹/节点调度对ffmpeg风控, 先探测并固定可用节点
                                 if platform == '快手直播':
-                                    real_url, origin_host = ipv4_direct_url(real_url)
+                                    real_url = ipv4_direct_url(real_url)
 
                                 ffmpeg_command = [
                                     'ffmpeg', "-y",
@@ -1243,9 +1354,6 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 ]
 
                                 headers = get_record_headers(platform, record_url)
-                                if origin_host:
-                                    host_header = f'Host: {origin_host}'
-                                    headers = f'{headers}\r\n{host_header}' if headers else host_header
                                 if headers:
                                     ffmpeg_command.insert(11, "-headers")
                                     ffmpeg_command.insert(12, headers)
