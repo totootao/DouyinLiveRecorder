@@ -545,13 +545,15 @@ def select_source_url(link, stream_info):
 
 def ipv4_direct_url(url: str) -> tuple[str, str | None]:
     """
-    将URL中的域名解析为IPv4地址并直接替换进URL, 返回 (新URL, 原域名)。
-    解析失败或无IPv4记录时原样返回 (原URL, None)。
+    将URL中的域名解析为可达的IPv4地址并直接替换进URL, 返回 (新URL, 原域名)。
+    解析失败、无IPv4记录或所有IP均连不通时原样返回 (原URL, None)。
 
     背景: 部分直播源CDN(如快手 tx-origin.pull.yximgs.com)的IPv6解析记录
     优先且多数服务器无IPv6出口, ffmpeg按解析顺序连接、IPv6超时后直接报错
     (返回码146), 不会自动回退IPv4。ffmpeg默认不校验TLS证书, 目标CDN兼容
     IP直连+Host头方式, 因此可安全地将IPv4直写URL。
+    另外CDN按DNS地区调度可能返回多个A记录, 对每个IP做TCP连通性探测
+    (3秒超时)后再选用, 避免选中不可达的节点。
     """
     try:
         parts = urllib.parse.urlsplit(url)
@@ -559,7 +561,20 @@ def ipv4_direct_url(url: str) -> tuple[str, str | None]:
         if not host or host.startswith('[') or re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', host):
             return url, None
         infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
-        ipv4 = sorted({i[4][0] for i in infos})[0]
+        candidates = sorted({i[4][0] for i in infos})
+        probe_port = parts.port or (443 if parts.scheme == 'https' else 80)
+        ipv4 = None
+        for candidate in candidates:
+            try:
+                conn = socket.create_connection((candidate, probe_port), timeout=3)
+                conn.close()
+                ipv4 = candidate
+                break
+            except OSError:
+                logger.warning(f"直播源 {host} 的IPv4记录 {candidate} 无法连通, 尝试下一个")
+        if not ipv4:
+            logger.warning(f"直播源 {host} 的所有IPv4记录均无法连通, 使用原URL")
+            return url, None
         port = f':{parts.port}' if parts.port else ''
         new_url = urllib.parse.urlunsplit(
             (parts.scheme, f'{ipv4}{port}', parts.path, parts.query, parts.fragment))
@@ -1200,6 +1215,11 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                         max_muxing_queue_size = "2048"
                                         break
 
+                                # 必须在构建ffmpeg_command之前完成URL改写, 否则 -i 仍是原域名
+                                origin_host = None
+                                if platform == '快手直播':
+                                    real_url, origin_host = ipv4_direct_url(real_url)
+
                                 ffmpeg_command = [
                                     'ffmpeg', "-y",
                                     "-v", "verbose",
@@ -1223,11 +1243,9 @@ def start_record(url_data: tuple, count_variable: int = -1) -> None:
                                 ]
 
                                 headers = get_record_headers(platform, record_url)
-                                if platform == '快手直播':
-                                    real_url, origin_host = ipv4_direct_url(real_url)
-                                    if origin_host:
-                                        host_header = f'Host: {origin_host}'
-                                        headers = f'{headers}\r\n{host_header}' if headers else host_header
+                                if origin_host:
+                                    host_header = f'Host: {origin_host}'
+                                    headers = f'{headers}\r\n{host_header}' if headers else host_header
                                 if headers:
                                     ffmpeg_command.insert(11, "-headers")
                                     ffmpeg_command.insert(12, headers)
